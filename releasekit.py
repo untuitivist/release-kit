@@ -1,0 +1,208 @@
+"""Release Kit: immutable ZIP installs with a recoverable activation journal."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+
+
+@contextlib.contextmanager
+def exclusive(path):
+    with path.open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Another deployment holds the lock") from exc
+        yield
+
+
+def version(tag):
+    if not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
+        raise ValueError("Expected a stable version like v1.2.3")
+    return tuple(map(int, tag.removeprefix("v").split(".")))
+
+
+class Updater:
+    def __init__(self, config):
+        config = Path(config).resolve()
+        self.base = config.parent
+        self.cfg = json.loads(config.read_text(encoding="utf-8-sig"))
+        self.root = (self.base / self.cfg["root"]).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.state = self.root / "state.json"
+        for key in ("activate", "health", "validate"):
+            args = self.cfg.get(key, []) if key == "validate" else self.cfg[key]
+            if not isinstance(args, list) or (key != "validate" and not args):
+                raise ValueError(f"Invalid command: {key}")
+
+    def status(self):
+        if self.state.exists():
+            return json.loads(self.state.read_text(encoding="utf-8"))
+        return {"current": None, "previous": None, "pending": None}
+
+    def save(self, state):
+        temp = self.root / "state.tmp"
+        temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        temp.replace(self.state)
+
+    def github(self, *args):
+        return subprocess.check_output(
+            ["gh", "release", *args, "--repo", self.cfg["repository"]],
+            encoding="utf-8", timeout=300, stdin=subprocess.DEVNULL)
+
+    def check(self):
+        release = json.loads(self.github("view", "--json", "tagName,body,assets"))
+        tag = release["tagName"]
+        current = self.status()["current"]
+        newer = version(tag) > (version(current) if current else ())
+        asset = next((a for a in release["assets"] if a["name"] == self.cfg["asset"]), None)
+        if not asset:
+            raise ValueError(f"Missing release asset: {self.cfg['asset']}")
+        digest = asset.get("digest") or ""
+        return {"latest": tag, "notes": release["body"], "available": newer,
+                "sha256": digest.removeprefix("sha256:")}
+
+    def hook(self, name, tag, timeout=60):
+        directory = self.root / tag
+        args = [s.replace("{dir}", str(directory)).replace("{version}", tag)
+                for s in self.cfg[name]]
+        env = os.environ.copy()
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "RELEASE_KIT_TOKEN"):
+            env.pop(key, None)
+        subprocess.run(args, cwd=self.base, check=True, timeout=timeout,
+                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def activate(self, tag):
+        self.hook("activate", tag)
+        deadline = time.monotonic() + self.cfg.get("timeout", 30)
+        while True:
+            try:
+                self.hook("health", tag, max(.1, deadline - time.monotonic()))
+                return
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Health check failed for {tag}")
+                time.sleep(.3)
+
+    def recover(self, state):
+        if state["pending"]:
+            if state["current"]:
+                self.activate(state["current"])
+            else:
+                self.hook("stop", state["pending"])
+            self.save(dict(state, pending=None))
+
+    def switch(self, state, tag):
+        if self.cfg.get("validate"):
+            self.hook("validate", tag)
+        journal = dict(state, pending=tag)
+        self.save(journal)
+        try:
+            self.activate(tag)
+            self.save({"current": tag, "previous": state["current"], "pending": None})
+        except Exception as failure:
+            try:
+                self.recover(journal)
+            except Exception as recovery:
+                raise RuntimeError(f"{failure}. Recovery failed: {recovery}") from recovery
+            raise RuntimeError(f"{failure}. Restored prior state") from failure
+
+    def run(self, action, archive=None, tag=None, sha256=None):
+        with exclusive(self.root / "deploy.lock"):
+            state = self.status()
+            self.recover(state)
+            state = self.status()
+            if action == "recover":
+                return state
+            if action == "rollback":
+                if not state["previous"]:
+                    raise ValueError("No previous version")
+                self.switch(state, state["previous"])
+                return self.status()
+            if action not in ("install", "update"):
+                raise ValueError("Unknown action")
+            if action == "update":
+                info = self.check()
+                if not info["available"]:
+                    return state
+                tag, sha256 = info["latest"], info["sha256"]
+            version(tag)
+            if not state["current"] and not self.cfg.get("stop"):
+                raise ValueError("First install requires a stop command")
+            if tag == state["current"]:
+                return state
+            if not sha256 or not re.fullmatch("[0-9a-fA-F]{64}", sha256):
+                raise ValueError("Missing SHA-256 digest. Use a recent gh or install locally.")
+            destination = self.root / tag
+            with tempfile.TemporaryDirectory(dir=self.root) as temp:
+                if action == "update":
+                    archive = Path(temp) / "package.zip"
+                    self.github("download", tag, "--pattern", self.cfg["asset"],
+                                "--output", str(archive))
+                with open(archive, "rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if digest != sha256.lower():
+                        raise ValueError("SHA-256 mismatch")
+                    if destination.exists():
+                        if (destination / ".release-digest").read_text() != digest:
+                            raise ValueError("Version already exists with different contents")
+                    else:
+                        stage = Path(temp) / "app"
+                        with zipfile.ZipFile(stream) as package:
+                            for item in package.infolist():
+                                parts = item.filename.split("/")
+                                if (".." in parts or item.filename.startswith("/") or
+                                        "\\" in item.filename or ":" in item.filename):
+                                    raise ValueError("Unsafe archive path")
+                                path = Path(package.extract(item, stage))
+                                if item.external_attr >> 16 & 0o111 and path.is_file():
+                                    path.chmod(0o755)
+                        (stage / ".release-digest").write_text(digest)
+                        stage.rename(destination)
+            self.switch(state, tag)
+            return self.status()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config")
+    parser.add_argument("action", choices=["status", "check", "update", "rollback",
+                                           "install", "recover", "serve"])
+    parser.add_argument("--zip")
+    parser.add_argument("--version")
+    parser.add_argument("--sha256")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    if args.action == "install" and not (args.zip and args.version and args.sha256):
+        parser.error("install requires --zip, --version and --sha256")
+    try:
+        updater = Updater(args.config)
+        if args.action == "serve":
+            from console import serve
+            updater.run("recover")
+            serve(updater, args.port)
+            return
+        if args.action in ("status", "check"):
+            result = getattr(updater, args.action)()
+        else:
+            result = updater.run(args.action, args.zip, args.version, args.sha256)
+        print(json.dumps(result, indent=2))
+    except Exception as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

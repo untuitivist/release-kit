@@ -1,0 +1,10 @@
+{
+  "repository": "OWNER/APP",
+  "asset": "app.zip",
+  "root": ".runtime",
+  "validate": ["python", "example.py", "validate", "{dir}"],
+  "activate": ["python", "example.py", "activate", "{dir}"],
+  "health": ["python", "example.py", "health", "{dir}"],
+  "stop": ["python", "example.py", "stop", "{dir}"],
+  "timeout": 10
+}

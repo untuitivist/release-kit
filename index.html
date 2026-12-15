@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Release Kit</title>
+<style>
+body{margin:8vh auto;padding:0 22px;max-width:760px;color:#18242e;font:15px/1.6 Inter,system-ui,sans-serif}
+h1{font-size:24px}form,section,dl{display:flex;flex-wrap:wrap;gap:14px}
+input,button{padding:10px 15px;border:1px solid #bac4c9;border-radius:6px;background:white;font:inherit}
+input{flex:1;min-width:120px}button{cursor:pointer}button:disabled{opacity:.48;cursor:default}
+button:enabled:hover{border-color:#037558}button.primary{background:#046b54;color:white}
+dl{border-block:1px solid #dde3e7;padding:20px 0}dl div{flex:1;min-width:126px}
+dt{color:#566570}dd{margin:0;font:600 19px/2 monospace}
+pre,p,dd{white-space:pre-wrap;overflow-wrap:anywhere}pre{font:inherit}
+#message{color:#865015} [hidden]{display:none}
+</style>
+<h1>Release Kit</h1>
+<form><input type="password" aria-label="管理令牌" placeholder="管理令牌" required><button>连接</button></form>
+<main hidden>
+<dl><div><dt>运行版本</dt><dd id="current"></dd></div>
+<div><dt>上个版本</dt><dd id="previous"></dd></div>
+<div><dt>最新发布</dt><dd id="latest">待检查</dd></div></dl>
+<section>
+<button data-action="check">检查更新</button>
+<button data-action="update" class="primary">安装最新版</button>
+<button data-action="rollback">回滚版本</button>
+<button data-action="recover" hidden>恢复上次部署</button>
+</section>
+</main>
+<p role="status" id="message"></p><pre id="notes"></pre>
+<script>
+const $ = selector => document.querySelector(selector)
+const form = $('form')
+let state = {}, available = false
+async function request(action) {
+  const response = await fetch('/'+action, {
+    method:'POST', headers:{Authorization:'Bearer '+$('input').value}
+  })
+  const data = await response.json()
+  if (!response.ok) throw Error(data.error)
+  return data
+}
+async function run(action) {
+  const buttons = document.querySelectorAll('button')
+  buttons.forEach(button => button.disabled = true)
+  $('#message').textContent = '处理中…'
+  try {
+    const result = await request(action)
+    if (action === 'check') {
+      $('#latest').textContent = result.latest
+      $('#notes').textContent = result.notes
+      available = result.available
+    } else {
+      available = false
+    }
+    $('#message').textContent = action === 'check' && !available ? '没有更新版本' : ''
+  } catch (error) {
+    $('#message').textContent = error.message
+  } finally {
+    try {
+      state = await request('status')
+      form.hidden = true
+      $('main').hidden = false
+      $('#current').textContent = state.current || '未安装'
+      $('#previous').textContent = state.previous || '无'
+      if (state.pending) $('#message').textContent = '待恢复版本 '+state.pending
+    } catch (error) {
+      form.hidden = false
+      $('main').hidden = true
+      $('#message').textContent = error.message
+    }
+    buttons.forEach(button => button.disabled = false)
+    $('[data-action=rollback]').disabled = !state.previous || !!state.pending
+    $('[data-action=update]').disabled = !available || !!state.pending
+    $('[data-action=recover]').hidden = !state.pending
+  }
+}
+form.onsubmit = event => {
+  event.preventDefault()
+  run('status')
+}
+document.querySelectorAll('[data-action]').forEach(button => {
+  button.onclick = () => run(button.dataset.action)
+})
+</script>
+</html>

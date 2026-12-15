@@ -1,6 +1,6 @@
 # Release Kit
 
-让宿主项目通过 CLI、浏览器或本机 HTTP API 安装 GitHub Release 中的 ZIP 包。更新器独立于应用运行，使用 Python 3.11+ 标准库。在线更新还需要已登录的 GitHub CLI `gh`，并要求 Release 资产提供 SHA-256 摘要。
+让宿主项目通过 CLI、浏览器或本机 HTTP API 安装 GitHub Release 中的 ZIP 包。更新器独立于应用运行，最低支持 Python 3.7，仅使用标准库。在线更新还需要已登录的 GitHub CLI `gh`，并要求 Release 资产提供 SHA-256 摘要。
 
 ## 作为 Git 子模块接入
 

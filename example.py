@@ -16,6 +16,9 @@ elif action == "activate":
 elif action == "health":
     sys.exit(0 if live.read_bytes() == source.read_bytes() else 1)
 elif action == "stop":
-    live.unlink(missing_ok=True)
+    try:
+        live.unlink()
+    except FileNotFoundError:
+        pass
 else:
     sys.exit("Unknown operation")

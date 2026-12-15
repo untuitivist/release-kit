@@ -15,3 +15,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m unittest -v
+      - name: Test minimum Python version
+        if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD:/src:ro" -w /src python:3.7-slim python -B -m unittest -v

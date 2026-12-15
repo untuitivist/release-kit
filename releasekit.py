@@ -32,7 +32,7 @@ def exclusive(path):
 def version(tag):
     if not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
         raise ValueError("Expected a stable version like v1.2.3")
-    return tuple(map(int, tag.removeprefix("v").split(".")))
+    return tuple(map(int, tag.lstrip("v").split(".")))
 
 
 class Updater:
@@ -73,7 +73,7 @@ class Updater:
             raise ValueError(f"Missing release asset: {self.cfg['asset']}")
         digest = asset.get("digest") or ""
         return {"latest": tag, "notes": release["body"], "available": newer,
-                "sha256": digest.removeprefix("sha256:")}
+                "sha256": digest[7:] if digest.startswith("sha256:") else digest}
 
     def hook(self, name, tag, timeout=60):
         directory = self.root / tag
@@ -82,7 +82,7 @@ class Updater:
         env = os.environ.copy()
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "RELEASE_KIT_TOKEN"):
             env.pop(key, None)
-        subprocess.run(args, cwd=self.base, check=True, timeout=timeout,
+        subprocess.run(args, cwd=str(self.base), check=True, timeout=timeout,
                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
     def activate(self, tag):
@@ -153,7 +153,10 @@ class Updater:
                     self.github("download", tag, "--pattern", self.cfg["asset"],
                                 "--output", str(archive))
                 with open(archive, "rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    checksum = hashlib.sha256()
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        checksum.update(chunk)
+                    digest = checksum.hexdigest()
                     if digest != sha256.lower():
                         raise ValueError("SHA-256 mismatch")
                     if destination.exists():

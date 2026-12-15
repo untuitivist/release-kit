@@ -1,12 +1,12 @@
 """Release Kit: immutable ZIP installs with a recoverable activation journal."""
 import argparse
 import contextlib
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
+import distribution
+from distribution import version, digest as file_digest
 import subprocess
 import tempfile
 import time
@@ -29,12 +29,6 @@ def exclusive(path):
         yield
 
 
-def version(tag):
-    if not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
-        raise ValueError("Expected a stable version like v1.2.3")
-    return tuple(map(int, tag.lstrip("v").split(".")))
-
-
 class Updater:
     def __init__(self, config):
         config = Path(config).resolve()
@@ -43,6 +37,10 @@ class Updater:
         self.root = (self.base / self.cfg["root"]).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.state = self.root / "state.json"
+        self.installer = None
+        if self.cfg.get('installer'):
+            self.installer = distribution.custom(self.base, self.cfg['installer'], 'Installer')
+            return
         for key in ("activate", "health", "validate"):
             args = self.cfg.get(key, []) if key == "validate" else self.cfg[key]
             if not isinstance(args, list) or (key != "validate" and not args):
@@ -64,6 +62,8 @@ class Updater:
             encoding="utf-8", timeout=300, stdin=subprocess.DEVNULL)
 
     def check(self):
+        if 'sources' in self.cfg:
+            return distribution.check(self.cfg, self.base, self.status()['current'])
         release = json.loads(self.github("view", "--json", "tagName,body,assets"))
         tag = release["tagName"]
         current = self.status()["current"]
@@ -77,6 +77,8 @@ class Updater:
 
     def hook(self, name, tag, timeout=60):
         directory = self.root / tag
+        if self.installer:
+            return getattr(self.installer, name)(directory, tag, timeout)
         args = [s.replace("{dir}", str(directory)).replace("{version}", tag)
                 for s in self.cfg[name]]
         env = os.environ.copy()
@@ -92,7 +94,7 @@ class Updater:
             try:
                 self.hook("health", tag, max(.1, deadline - time.monotonic()))
                 return
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"Health check failed for {tag}")
                 time.sleep(.3)
@@ -106,7 +108,7 @@ class Updater:
             self.save(dict(state, pending=None))
 
     def switch(self, state, tag):
-        if self.cfg.get("validate"):
+        if self.installer or self.cfg.get("validate"):
             self.hook("validate", tag)
         journal = dict(state, pending=tag)
         self.save(journal)
@@ -140,7 +142,7 @@ class Updater:
                     return state
                 tag, sha256 = info["latest"], info["sha256"]
             version(tag)
-            if not state["current"] and not self.cfg.get("stop"):
+            if not state["current"] and not self.installer and not self.cfg.get("stop"):
                 raise ValueError("First install requires a stop command")
             if tag == state["current"]:
                 return state
@@ -150,48 +152,60 @@ class Updater:
             with tempfile.TemporaryDirectory(dir=self.root) as temp:
                 if action == "update":
                     archive = Path(temp) / "package.zip"
-                    self.github("download", tag, "--pattern", self.cfg["asset"],
-                                "--output", str(archive))
-                with open(archive, "rb") as stream:
-                    checksum = hashlib.sha256()
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        checksum.update(chunk)
-                    digest = checksum.hexdigest()
-                    if digest != sha256.lower():
-                        raise ValueError("SHA-256 mismatch")
-                    if destination.exists():
-                        if (destination / ".release-digest").read_text() != digest:
-                            raise ValueError("Version already exists with different contents")
+                    if 'sources' in self.cfg:
+                        distribution.download(self.cfg, self.base, info, archive)
                     else:
-                        stage = Path(temp) / "app"
-                        with zipfile.ZipFile(stream) as package:
-                            for item in package.infolist():
-                                parts = item.filename.split("/")
-                                if (".." in parts or item.filename.startswith("/") or
-                                        "\\" in item.filename or ":" in item.filename):
-                                    raise ValueError("Unsafe archive path")
-                                path = Path(package.extract(item, stage))
-                                if item.external_attr >> 16 & 0o111 and path.is_file():
-                                    path.chmod(0o755)
-                        (stage / ".release-digest").write_text(digest)
-                        stage.rename(destination)
+                        self.github('download', tag, '--pattern', self.cfg['asset'],
+                                    '--output', str(archive))
+                digest = file_digest(Path(archive))
+                if digest != sha256.lower():
+                    raise ValueError("SHA-256 mismatch")
+                if destination.exists():
+                    if (destination / ".release-digest").read_text() != digest:
+                        raise ValueError("Version already exists with different contents")
+                else:
+                    stage = Path(temp) / "app"
+                    with zipfile.ZipFile(archive) as package:
+                        for item in package.infolist():
+                            parts = item.filename.split("/")
+                            if (".." in parts or item.filename.startswith("/") or
+                                    "\\" in item.filename or ":" in item.filename):
+                                raise ValueError("Unsafe archive path")
+                            path = Path(package.extract(item, stage))
+                            if item.external_attr >> 16 & 0o111 and path.is_file():
+                                path.chmod(0o755)
+                    (stage / ".release-digest").write_text(digest)
+                    stage.rename(destination)
             self.switch(state, tag)
             return self.status()
 
 
 def main():
     parser = argparse.ArgumentParser()
+    import sys
+    if sys.argv[1:2] == ['init']:
+        from bootstrap import initialize
+        initialize(sys.argv[2:])
+        return
     parser.add_argument("config")
     parser.add_argument("action", choices=["status", "check", "update", "rollback",
-                                           "install", "recover", "serve"])
+                                           "install", "recover", "serve", "publish", "sync"])
     parser.add_argument("--zip")
     parser.add_argument("--version")
     parser.add_argument("--sha256")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument('--target', '--to', action='append')
+    parser.add_argument('--from', dest='origin')
+    parser.add_argument('--retry-failed', action='store_true')
     args = parser.parse_args()
     if args.action == "install" and not (args.zip and args.version and args.sha256):
         parser.error("install requires --zip, --version and --sha256")
     try:
+        if args.action in ('publish', 'sync'):
+            from publisher import publish
+            with exclusive(Path(args.config).resolve().parent / '.release-publish.lock'):
+                print(json.dumps(publish(args.config, args), indent=2))
+            return
         updater = Updater(args.config)
         if args.action == "serve":
             from console import serve

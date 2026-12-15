@@ -1,15 +1,36 @@
 # Release Kit
 
-让宿主项目通过 CLI、浏览器或本机 HTTP API 安装 GitHub Release 中的 ZIP 包。更新器独立于应用运行，最低支持 Python 3.7，仅使用标准库。在线更新还需要已登录的 GitHub CLI `gh`，并要求 Release 资产提供 SHA-256 摘要。
+通过 CLI、浏览器和本机 HTTP API 发布、更新及回滚 ZIP 应用。核心支持 Python 3.7+。公开 GitHub、HTTP 和本地更新只用标准库。私有 GitHub 下载及 GitHub 发布使用已授权的 `gh`。
 
-## 作为 Git 子模块接入
+## 从公开 GitHub 项目开始
+
+在应用仓库根目录执行，把 `OWNER/APP` 替换成发布仓库。
+
+```sh
+git submodule add https://github.com/untuitivist/release-kit.git third-parties/release-kit
+python third-parties/release-kit/releasekit.py init --repo OWNER/APP --workflow
+```
+
+向导生成客户端配置 `release.client.json`、发布配置 `release.publish.json`、安装适配器 `release_host.py` 和标签工作流。示例将根目录的 `index.html` 打进 `dist/app.zip`，并在安装时原子替换 `.runtime/public/index.html`。实际项目请按构建产物修改工作流的打包步骤和宿主的四个命令。把 `.runtime/`、`.release-*.json` 和 `.release-publish.lock` 加入宿主 `.gitignore`。
+
+提交子模块和生成的文件后推送 `v1.0.0` 形式的标签。工作流用当前仓库的 `github.token` 发布 `app.zip` 和 `stable.json`。客户端执行以下命令，无需登录 GitHub。
+
+```sh
+python third-parties/release-kit/releasekit.py release.client.json check
+python third-parties/release-kit/releasekit.py release.client.json update
+python third-parties/release-kit/releasekit.py release.client.json rollback
+```
+
+[多渠道配置、签名及扩展接口](examples/README.md) · [标签工作流](examples/tag.yml)
+
+## 兼容旧版 gh 配置
 
 ```sh
 git submodule add https://github.com/untuitivist/release-kit.git third-parties/release-kit
 git submodule update --init --recursive
 ```
 
-在宿主根目录创建 `release.json`，参考 [example.json](example.json)。每个应用使用独立的持久化 `root`，把配置、数据库、日志和用户文件放在版本目录外。将运行目录加入宿主 `.gitignore`。父仓库提交 `.gitmodules` 和子模块指针即可固定更新器版本。
+在宿主根目录创建 `release.json`，参考 [example.json](example.json)。此模式需要已授权的 GitHub CLI 及资产摘要。每个应用使用独立的持久化 `root`，把配置、数据库、日志和用户文件放在版本目录外。将运行目录加入宿主 `.gitignore`。父仓库提交 `.gitmodules` 和子模块指针即可固定更新器版本。
 
 ```json
 {

@@ -1,2 +1,4 @@
 __pycache__/
 .runtime/
+.release-*.json
+.release-publish.lock

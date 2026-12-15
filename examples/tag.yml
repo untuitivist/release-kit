@@ -1,0 +1,23 @@
+name: Publish static site
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+concurrency: release-kit-stable
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Package site
+        run: |
+          mkdir -p dist
+          python -m zipfile -c dist/app.zip index.html
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python third-parties/release-kit/releasekit.py release.publish.json publish --version "$GITHUB_REF_NAME"

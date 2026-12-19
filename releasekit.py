@@ -51,6 +51,38 @@ class Updater:
             return json.loads(self.state.read_text(encoding="utf-8"))
         return {"current": None, "previous": None, "pending": None}
 
+    def releases(self):
+        state = self.status()
+        items = []
+        if self.root.is_dir():
+            for entry in self.root.iterdir():
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                digest_file = entry / ".release-digest"
+                if not digest_file.is_file():
+                    continue
+                try:
+                    ver_key = version(entry.name)
+                except ValueError:
+                    continue
+                try:
+                    mtime = digest_file.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                items.append((ver_key, mtime, entry.name))
+        items.sort(key=lambda x: (x[2] == state.get("current"),
+                                  x[2] == state.get("previous"),
+                                  x[0], x[1]), reverse=True)
+        return [
+            {
+                "version": name,
+                "installed_at": mtime,
+                "current": name == state.get("current"),
+                "previous": name == state.get("previous"),
+            }
+            for _, mtime, name in items
+        ]
+
     def save(self, state):
         temp = self.root / "state.tmp"
         temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -130,9 +162,17 @@ class Updater:
             if action == "recover":
                 return state
             if action == "rollback":
-                if not state["previous"]:
+                target = tag or state["previous"]
+                if not target:
                     raise ValueError("No previous version")
-                self.switch(state, state["previous"])
+                if "/" in target or "\\" in target or ".." in target:
+                    raise ValueError("Invalid rollback version")
+                version(target)
+                if target == state["current"]:
+                    return state
+                if not (self.root / target / ".release-digest").is_file():
+                    raise ValueError("Release is not installed: {}".format(target))
+                self.switch(state, target)
                 return self.status()
             if action not in ("install", "update"):
                 raise ValueError("Unknown action")
@@ -188,7 +228,7 @@ def main():
         initialize(sys.argv[2:])
         return
     parser.add_argument("config")
-    parser.add_argument("action", choices=["status", "check", "update", "rollback",
+    parser.add_argument("action", choices=["status", "check", "releases", "update", "rollback",
                                            "install", "recover", "serve", "publish", "sync"])
     parser.add_argument("--zip")
     parser.add_argument("--version")
@@ -212,7 +252,7 @@ def main():
             updater.run("recover")
             serve(updater, args.port)
             return
-        if args.action in ("status", "check"):
+        if args.action in ("status", "check", "releases"):
             result = getattr(updater, args.action)()
         else:
             result = updater.run(args.action, args.zip, args.version, args.sha256)

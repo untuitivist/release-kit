@@ -39,7 +39,13 @@ def make_server(updater, port):
                     data = updater.status()
                 elif self.path == "/check":
                     data = updater.check()
-                elif self.path in ("/update", "/rollback", "/recover"):
+                elif self.path == "/releases":
+                    data = updater.releases()
+                elif self.path == "/rollback":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    data = updater.run("rollback", tag=body.get("version") if isinstance(body, dict) else None)
+                elif self.path in ("/update", "/recover"):
                     data = updater.run(self.path[1:])
                 else:
                     return self.reply(404, {"error": "Unknown route"})

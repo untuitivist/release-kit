@@ -71,3 +71,21 @@ class Deployment(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lock"):
                 self.app.run("rollback")
         self.assertEqual(self.live.read_text(), "v1.0.0")
+
+    def test_releases_and_target_rollback(self):
+        self.install("v1.1.0")
+        self.install("v2.0.0")
+        listed = self.app.releases()
+        self.assertEqual([r["version"] for r in listed], ["v2.0.0", "v1.1.0", "v1.0.0"])
+        self.assertTrue(listed[0]["current"])
+        self.assertTrue(listed[1]["previous"])
+
+        st = self.app.run("rollback", tag="v1.0.0")
+        self.assertEqual(st["current"], "v1.0.0")
+        self.assertEqual(st["previous"], "v2.0.0")
+        self.assertEqual(self.live.read_text(), "v1.0.0")
+
+        with self.assertRaises(ValueError):
+            self.app.run("rollback", tag="v9.9.9")
+        with self.assertRaises(ValueError):
+            self.app.run("rollback", tag="../v1.0.0")
